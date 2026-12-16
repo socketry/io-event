@@ -140,6 +140,134 @@ Cancellable = Sus::Shared("cancellable") do
 			expect(status).to be(:success?)
 		end
 	end
+	
+	with "a socket pair" do
+		let(:sockets) {UNIXSocket.pair}
+		let(:local) {sockets.first}
+		let(:remote) {sockets.last}
+		
+		after do
+			local.close
+			remote.close
+		end
+		
+		it "does not keep cancelled events registered on subsequent waits" do
+			skip "Requires the KQueue selector" unless defined?(IO::Event::Selector::KQueue) && selector.is_a?(IO::Event::Selector::KQueue)
+			
+			cancelled = Fiber.new do
+				selector.io_wait(Fiber.current, local, IO::WRITABLE)
+			rescue Interrupt
+				# The pending wait was cancelled.
+			end
+			
+			cancelled.transfer
+			cancelled.raise(Interrupt)
+			expect(cancelled).not.to be(:alive?)
+			
+			readable = nil
+			reader = Fiber.new do
+				readable = selector.io_wait(Fiber.current, local, IO::READABLE)
+			end
+			
+			reader.transfer
+			expect(selector.select(0)).to be == 0
+			expect(reader).to be(:alive?)
+			
+			remote.write(".")
+			expect(selector.select(1)).to be == 1
+			expect(readable).to be == IO::READABLE
+		end
+		
+		it "keeps waiting for remaining events when another waiter on the same io is cancelled" do
+			skip "Requires the KQueue selector" unless defined?(IO::Event::Selector::KQueue) && selector.is_a?(IO::Event::Selector::KQueue)
+			
+			readable = nil
+			
+			reader = Fiber.new do
+				readable = selector.io_wait(Fiber.current, local, IO::READABLE)
+			end
+			
+			writer = Fiber.new do
+				selector.io_wait(Fiber.current, local, IO::WRITABLE)
+			rescue Interrupt
+				# The pending wait was cancelled.
+			end
+			
+			reader.transfer
+			writer.transfer
+			writer.raise(Interrupt)
+			expect(writer).not.to be(:alive?)
+			
+			expect(selector.select(0)).to be == 0
+			expect(reader).to be(:alive?)
+			
+			remote.write(".")
+			expect(selector.select(1)).to be == 1
+			expect(readable).to be == IO::READABLE
+		end
+		
+		it "keeps an event registered when one of two waiters for the same event is cancelled" do
+			skip "Requires the KQueue selector" unless defined?(IO::Event::Selector::KQueue) && selector.is_a?(IO::Event::Selector::KQueue)
+			
+			readable = nil
+			
+			reader1 = Fiber.new do
+				selector.io_wait(Fiber.current, local, IO::READABLE)
+			rescue Interrupt
+				# The pending wait was cancelled.
+			end
+			
+			reader2 = Fiber.new do
+				readable = selector.io_wait(Fiber.current, local, IO::READABLE)
+			end
+			
+			reader1.transfer
+			reader2.transfer
+			reader1.raise(Interrupt)
+			expect(reader1).not.to be(:alive?)
+			
+			remote.write(".")
+			expect(selector.select(1)).to be == 1
+			expect(readable).to be == IO::READABLE
+		end
+		
+		it "does not retain events after a failed registration" do
+			skip "Requires the KQueue selector" unless defined?(IO::Event::Selector::KQueue) && selector.is_a?(IO::Event::Selector::KQueue)
+			
+			stale_local, stale_remote = UNIXSocket.pair
+			fd = stale_local.fileno
+			alias_io = IO.for_fd(fd, autoclose: false)
+			stale_local.close
+			stale_remote.close
+			
+			expect do
+				selector.io_wait(Fiber.current, alias_io, IO::WRITABLE)
+			end.to raise_exception(Errno::EBADF)
+			
+			reopened_local, reopened_remote = UNIXSocket.pair
+			if reopened_remote.fileno == fd
+				reopened_local, reopened_remote = reopened_remote, reopened_local
+			end
+			
+			if reopened_local.fileno == fd
+				readable = nil
+				reader = Fiber.new do
+					readable = selector.io_wait(Fiber.current, reopened_local, IO::READABLE)
+				end
+				
+				reader.transfer
+				expect(selector.select(0)).to be == 0
+				expect(reader).to be(:alive?)
+				
+				reopened_remote.write(".")
+				expect(selector.select(1)).to be == 1
+				expect(readable).to be == IO::READABLE
+			end
+		ensure
+			reopened_local&.close
+			reopened_remote&.close
+		end
+	end
 end
 
 IO::Event::Selector.constants.each do |name|
