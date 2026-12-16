@@ -71,6 +71,11 @@ struct IO_Event_Selector_KQueue_Descriptor
 	
 	// The events that are currently ready:
 	enum IO_Event ready_events;
+	
+	// Active waiter counts per registered event filter:
+	size_t readable_count;
+	size_t writable_count;
+	size_t exit_count;
 };
 
 static
@@ -249,15 +254,66 @@ int IO_Event_Selector_KQueue_Descriptor_update(struct IO_Event_Selector_KQueue *
 }
 
 inline static
+enum IO_Event IO_Event_Selector_KQueue_Descriptor_waiting_events(const struct IO_Event_Selector_KQueue_Descriptor *kqueue_descriptor)
+{
+	enum IO_Event waiting_events = 0;
+	
+	if (kqueue_descriptor->readable_count > 0) waiting_events |= IO_EVENT_READABLE;
+	if (kqueue_descriptor->writable_count > 0) waiting_events |= IO_EVENT_WRITABLE;
+	if (kqueue_descriptor->exit_count > 0) waiting_events |= IO_EVENT_EXIT;
+	
+	return waiting_events;
+}
+
+inline static
+void IO_Event_Selector_KQueue_Descriptor_delete(struct IO_Event_Selector_KQueue *selector, uintptr_t identifier, enum IO_Event events)
+{
+	if (selector->descriptor < 0) return;
+	
+	if (events & IO_EVENT_READABLE) {
+		struct kevent kev = {0};
+		kev.ident = identifier;
+		kev.filter = EVFILT_READ;
+		kev.flags = EV_DELETE;
+		kevent(selector->descriptor, &kev, 1, NULL, 0, NULL);
+	}
+	
+	if (events & IO_EVENT_WRITABLE) {
+		struct kevent kev = {0};
+		kev.ident = identifier;
+		kev.filter = EVFILT_WRITE;
+		kev.flags = EV_DELETE;
+		kevent(selector->descriptor, &kev, 1, NULL, 0, NULL);
+	}
+	
+	if (events & IO_EVENT_EXIT) {
+		struct kevent kev = {0};
+		kev.ident = identifier;
+		kev.filter = EVFILT_PROC;
+		kev.flags = EV_DELETE;
+		kevent(selector->descriptor, &kev, 1, NULL, 0, NULL);
+	}
+}
+
+inline static
 int IO_Event_Selector_KQueue_Waiting_register(struct IO_Event_Selector_KQueue *selector, uintptr_t identifier, struct IO_Event_Selector_KQueue_Waiting *waiting)
 {
 	struct IO_Event_Selector_KQueue_Descriptor *kqueue_descriptor = IO_Event_Selector_KQueue_Descriptor_lookup(selector, identifier);
+	
+	enum IO_Event previous_waiting_events = kqueue_descriptor->waiting_events;
 	
 	// We are waiting for these events:
 	kqueue_descriptor->waiting_events |= waiting->events;
 	
 	int result = IO_Event_Selector_KQueue_Descriptor_update(selector, identifier, kqueue_descriptor);
-	if (result == -1) return -1;
+	if (result == -1) {
+		kqueue_descriptor->waiting_events = previous_waiting_events;
+		return -1;
+	}
+	
+	if (waiting->events & IO_EVENT_READABLE) kqueue_descriptor->readable_count += 1;
+	if (waiting->events & IO_EVENT_WRITABLE) kqueue_descriptor->writable_count += 1;
+	if (waiting->events & IO_EVENT_EXIT) kqueue_descriptor->exit_count += 1;
 	
 	IO_Event_List_prepend(&kqueue_descriptor->list, &waiting->list);
 	
@@ -265,10 +321,37 @@ int IO_Event_Selector_KQueue_Waiting_register(struct IO_Event_Selector_KQueue *s
 }
 
 inline static
-void IO_Event_Selector_KQueue_Waiting_cancel(struct IO_Event_Selector_KQueue_Waiting *waiting)
+void IO_Event_Selector_KQueue_Waiting_cancel(struct IO_Event_Selector_KQueue *selector, uintptr_t identifier, struct IO_Event_Selector_KQueue_Waiting *waiting)
 {
 	IO_Event_List_pop(&waiting->list);
 	waiting->fiber = 0;
+	
+	if (identifier < selector->descriptors.limit && selector->descriptors.base[identifier]) {
+		struct IO_Event_Selector_KQueue_Descriptor *kqueue_descriptor = selector->descriptors.base[identifier];
+		
+		if (waiting->events & IO_EVENT_READABLE) {
+			assert(kqueue_descriptor->readable_count > 0);
+			kqueue_descriptor->readable_count -= 1;
+		}
+		if (waiting->events & IO_EVENT_WRITABLE) {
+			assert(kqueue_descriptor->writable_count > 0);
+			kqueue_descriptor->writable_count -= 1;
+		}
+		if (waiting->events & IO_EVENT_EXIT) {
+			assert(kqueue_descriptor->exit_count > 0);
+			kqueue_descriptor->exit_count -= 1;
+		}
+		
+		enum IO_Event waiting_events = IO_Event_Selector_KQueue_Descriptor_waiting_events(kqueue_descriptor);
+		enum IO_Event unused_events = kqueue_descriptor->registered_events & ~waiting_events;
+		
+		kqueue_descriptor->waiting_events = waiting_events;
+		
+		if (unused_events) {
+			IO_Event_Selector_KQueue_Descriptor_delete(selector, identifier, unused_events);
+			kqueue_descriptor->registered_events &= ~unused_events;
+		}
+	}
 }
 
 void IO_Event_Selector_KQueue_Descriptor_initialize(void *element)
@@ -278,6 +361,9 @@ void IO_Event_Selector_KQueue_Descriptor_initialize(void *element)
 	kqueue_descriptor->waiting_events = 0;
 	kqueue_descriptor->registered_events = 0;
 	kqueue_descriptor->ready_events = 0;
+	kqueue_descriptor->readable_count = 0;
+	kqueue_descriptor->writable_count = 0;
+	kqueue_descriptor->exit_count = 0;
 }
 
 void IO_Event_Selector_KQueue_Descriptor_free(void *element)
@@ -472,7 +558,7 @@ static
 VALUE process_wait_ensure(VALUE _arguments) {
 	struct process_wait_arguments *arguments = (struct process_wait_arguments *)_arguments;
 	
-	IO_Event_Selector_KQueue_Waiting_cancel(arguments->waiting);
+	IO_Event_Selector_KQueue_Waiting_cancel(arguments->selector, arguments->pid, arguments->waiting);
 	
 	return Qnil;
 }
@@ -524,13 +610,14 @@ VALUE IO_Event_Selector_KQueue_process_wait(VALUE self, VALUE fiber, VALUE _pid,
 struct io_wait_arguments {
 	struct IO_Event_Selector_KQueue *selector;
 	struct IO_Event_Selector_KQueue_Waiting *waiting;
+	int descriptor;
 };
 
 static
 VALUE io_wait_ensure(VALUE _arguments) {
 	struct io_wait_arguments *arguments = (struct io_wait_arguments *)_arguments;
 	
-	IO_Event_Selector_KQueue_Waiting_cancel(arguments->waiting);
+	IO_Event_Selector_KQueue_Waiting_cancel(arguments->selector, arguments->descriptor, arguments->waiting);
 	
 	return Qnil;
 }
@@ -572,6 +659,7 @@ VALUE IO_Event_Selector_KQueue_io_wait(VALUE self, VALUE fiber, VALUE io, VALUE 
 	struct io_wait_arguments io_wait_arguments = {
 		.selector = selector,
 		.waiting = &waiting,
+		.descriptor = descriptor,
 	};
 	
 	if (DEBUG_IO_WAIT) fprintf(stderr, "IO_Event_Selector_KQueue_io_wait descriptor=%d\n", descriptor);
@@ -977,11 +1065,13 @@ int IO_Event_Selector_KQueue_handle(struct IO_Event_Selector_KQueue *selector, u
 	struct IO_Event_List *list = &kqueue_descriptor->list;
 	struct IO_Event_List *node = list->tail;
 	
-	// Reset the events back to 0 so that we can re-arm if necessary:
-	kqueue_descriptor->waiting_events = 0;
-	
 	// It's possible (but unlikely) that the address of list will changing during iteration.
 	while (node != list) {
+		if (!node->type) {
+			node = node->tail;
+			continue;
+		}
+		
 		struct IO_Event_Selector_KQueue_Waiting *waiting = (struct IO_Event_Selector_KQueue_Waiting *)node;
 		
 		enum IO_Event matching_events = waiting->events & ready_events;
@@ -997,10 +1087,11 @@ int IO_Event_Selector_KQueue_handle(struct IO_Event_Selector_KQueue *selector, u
 			node = saved->tail;
 			IO_Event_List_pop(saved);
 		} else {
-			kqueue_descriptor->waiting_events |= waiting->events;
 			node = node->tail;
 		}
 	}
+	
+	kqueue_descriptor->waiting_events = IO_Event_Selector_KQueue_Descriptor_waiting_events(kqueue_descriptor);
 	
 	return IO_Event_Selector_KQueue_Descriptor_update(selector, identifier, kqueue_descriptor);
 }
