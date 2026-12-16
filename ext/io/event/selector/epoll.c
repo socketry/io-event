@@ -202,11 +202,13 @@ int events_from_epoll_flags(uint32_t flags)
 	
 	if (DEBUG) fprintf(stderr, "events_from_epoll_flags flags=%d\n", flags);
 	
-	// Occasionally, (and noted specifically when dealing with child processes stdout), flags will only be POLLHUP. In this case, we arm the file descriptor for reading so that the HUP will be noted, rather than potentially ignored, since there is no dedicated event for it.
-	// if (flags & (EPOLLIN)) events |= IO_EVENT_READABLE;
-	if (flags & (EPOLLIN|EPOLLHUP|EPOLLERR)) events |= IO_EVENT_READABLE;
+	if (flags & EPOLLIN) events |= IO_EVENT_READABLE;
 	if (flags & EPOLLPRI) events |= IO_EVENT_PRIORITY;
 	if (flags & EPOLLOUT) events |= IO_EVENT_WRITABLE;
+	
+	if (flags & (EPOLLHUP | EPOLLERR)) {
+		events |= IO_EVENT_READABLE | IO_EVENT_WRITABLE;
+	}
 	
 	return events;
 }
@@ -1018,6 +1020,10 @@ int IO_Event_Selector_EPoll_handle(struct IO_Event_Selector_EPoll *selector, con
 		
 		// Compute the intersection of the events we are waiting for and the events that occured:
 		enum IO_Event matching_events = waiting->events & ready_events;
+		
+		if (!matching_events && (event->events & (EPOLLHUP | EPOLLERR))) {
+			matching_events = waiting->events;
+		}
 		
 		if (DEBUG) fprintf(stderr, "IO_Event_Selector_EPoll_handle: descriptor=%d, ready_events=%d, waiting_events=%d, matching_events=%d\n", descriptor, ready_events, waiting->events, matching_events);
 		

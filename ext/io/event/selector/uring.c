@@ -1009,10 +1009,11 @@ static inline
 int events_from_poll_flags(short flags) {
 	int events = 0;
 	
-	// See `epoll.c` for details regarding POLLHUP:
-	if (flags & (POLLIN|POLLHUP|POLLERR)) events |= IO_EVENT_READABLE;
+	// See `epoll.c` for details regarding POLLHUP and POLLERR:
+	if (flags & POLLIN) events |= IO_EVENT_READABLE;
 	if (flags & POLLPRI) events |= IO_EVENT_PRIORITY;
 	if (flags & POLLOUT) events |= IO_EVENT_WRITABLE;
+	if (flags & (POLLHUP | POLLERR)) events |= IO_EVENT_READABLE | IO_EVENT_WRITABLE;
 	
 	return events;
 }
@@ -1020,6 +1021,7 @@ int events_from_poll_flags(short flags) {
 struct io_wait_arguments {
 	struct IO_Event_Selector_URing *selector;
 	struct IO_Event_Selector_URing_Waiting *waiting;
+	int events;
 	short flags;
 };
 
@@ -1051,7 +1053,12 @@ VALUE io_wait_transfer(VALUE _arguments) {
 	} else if (result > 0) {
 		// We explicitly filter the resulting events based on the requested events.
 		// In some cases, poll will report events we didn't ask for.
-		return RB_INT2NUM(events_from_poll_flags(arguments->waiting->result & arguments->flags));
+		short ready_flags = result & arguments->flags;
+		int matching_events = events_from_poll_flags(ready_flags) & arguments->events;
+		if (!matching_events && (ready_flags & (POLLHUP | POLLERR))) {
+			matching_events = arguments->events;
+		}
+		return RB_INT2NUM(matching_events);
 	} else {
 		return Qfalse;
 	}
@@ -1063,7 +1070,8 @@ VALUE IO_Event_Selector_URing_io_wait(VALUE self, VALUE fiber, VALUE io, VALUE e
 	
 	int descriptor = IO_Event_Selector_io_descriptor(io);
 	
-	short flags = poll_flags_from_events(NUM2INT(events));
+	int requested_events = NUM2INT(events);
+	short flags = poll_flags_from_events(requested_events);
 	
 	if (DEBUG) fprintf(stderr, "IO_Event_Selector_URing_io_wait:io_uring_prep_poll_add(descriptor=%d, flags=%d, fiber=%p)\n", descriptor, flags, (void*)fiber);
 	
@@ -1084,6 +1092,7 @@ VALUE IO_Event_Selector_URing_io_wait(VALUE self, VALUE fiber, VALUE io, VALUE e
 	struct io_wait_arguments io_wait_arguments = {
 		.selector = selector,
 		.waiting = &waiting,
+		.events = requested_events,
 		.flags = flags
 	};
 	
