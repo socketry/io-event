@@ -44,6 +44,15 @@ struct IO_Event_Selector_KQueue_Waiting
 	VALUE fiber;
 };
 
+struct IO_Event_Selector_KQueue_Process_Waiting
+{
+	struct IO_Event_List list;
+	
+	pid_t pid;
+	int ready;
+	VALUE fiber;
+};
+
 struct IO_Event_Selector_KQueue
 {
 	struct IO_Event_Selector backend;
@@ -56,6 +65,7 @@ struct IO_Event_Selector_KQueue
 	struct IO_Event_Interrupt interrupt;
 #endif
 	struct IO_Event_Array descriptors;
+	struct IO_Event_List processes;
 };
 
 // This represents zero or more fibers waiting for a specific descriptor.
@@ -92,11 +102,22 @@ void IO_Event_Selector_KQueue_Descriptor_mark(void *_descriptor)
 }
 
 static
+void IO_Event_Selector_KQueue_Process_Waiting_mark(struct IO_Event_List *_waiting)
+{
+	struct IO_Event_Selector_KQueue_Process_Waiting *waiting = (void*)_waiting;
+	
+	if (waiting->fiber) {
+		rb_gc_mark_movable(waiting->fiber);
+	}
+}
+
+static
 void IO_Event_Selector_KQueue_Type_mark(void *_selector)
 {
 	struct IO_Event_Selector_KQueue *selector = _selector;
 	IO_Event_Selector_mark(&selector->backend);
 	IO_Event_Array_each(&selector->descriptors, IO_Event_Selector_KQueue_Descriptor_mark);
+	IO_Event_List_immutable_each(&selector->processes, IO_Event_Selector_KQueue_Process_Waiting_mark);
 }
 
 static
@@ -118,11 +139,22 @@ void IO_Event_Selector_KQueue_Descriptor_compact(void *_descriptor)
 }
 
 static
+void IO_Event_Selector_KQueue_Process_Waiting_compact(struct IO_Event_List *_waiting)
+{
+	struct IO_Event_Selector_KQueue_Process_Waiting *waiting = (void*)_waiting;
+	
+	if (waiting->fiber) {
+		waiting->fiber = rb_gc_location(waiting->fiber);
+	}
+}
+
+static
 void IO_Event_Selector_KQueue_Type_compact(void *_selector)
 {
 	struct IO_Event_Selector_KQueue *selector = _selector;
 	IO_Event_Selector_compact(&selector->backend);
 	IO_Event_Array_each(&selector->descriptors, IO_Event_Selector_KQueue_Descriptor_compact);
+	IO_Event_List_immutable_each(&selector->processes, IO_Event_Selector_KQueue_Process_Waiting_compact);
 }
 
 static
@@ -190,8 +222,6 @@ enum IO_Event events_from_kevent_filter(int filter)
 			return IO_EVENT_READABLE;
 		case EVFILT_WRITE:
 			return IO_EVENT_WRITABLE;
-		case EVFILT_PROC:
-			return IO_EVENT_EXIT;
 		default:
 			return 0;
 	}
@@ -201,7 +231,7 @@ inline static
 int IO_Event_Selector_KQueue_Descriptor_update(struct IO_Event_Selector_KQueue *selector, uintptr_t identifier, struct IO_Event_Selector_KQueue_Descriptor *kqueue_descriptor)
 {
 	int count = 0;
-	struct kevent kevents[3] = {0};
+	struct kevent kevents[2] = {0};
 	
 	if (kqueue_descriptor->waiting_events & IO_EVENT_READABLE) {
 		kevents[count].ident = identifier;
@@ -220,15 +250,6 @@ int IO_Event_Selector_KQueue_Descriptor_update(struct IO_Event_Selector_KQueue *
 		kevents[count].ident = identifier;
 		kevents[count].filter = EVFILT_WRITE;
 		kevents[count].flags = EV_ADD | EV_ONESHOT;
-		kevents[count].udata = (void *)kqueue_descriptor;
-		count++;
-	}
-	
-	if (kqueue_descriptor->waiting_events & IO_EVENT_EXIT) {
-		kevents[count].ident = identifier;
-		kevents[count].filter = EVFILT_PROC;
-		kevents[count].flags = EV_ADD | EV_ONESHOT;
-		kevents[count].fflags = NOTE_EXIT;
 		kevents[count].udata = (void *)kqueue_descriptor;
 		count++;
 	}
@@ -297,6 +318,7 @@ VALUE IO_Event_Selector_KQueue_allocate(VALUE self) {
 	selector->descriptors.element_initialize = IO_Event_Selector_KQueue_Descriptor_initialize;
 	selector->descriptors.element_free = IO_Event_Selector_KQueue_Descriptor_free;
 	
+	IO_Event_List_initialize(&selector->processes);
 	IO_Event_Array_initialize(&selector->descriptors, IO_EVENT_ARRAY_DEFAULT_COUNT, sizeof(struct IO_Event_Selector_KQueue_Descriptor));
 	
 	return instance;
@@ -428,9 +450,62 @@ VALUE IO_Event_Selector_KQueue_ready_p(VALUE self) {
 	return IO_Event_Selector_ready_p(&selector->backend) ? Qtrue : Qfalse;
 }
 
+static
+int IO_Event_Selector_KQueue_Process_waiting_p(struct IO_Event_Selector_KQueue *selector, pid_t pid)
+{
+	struct IO_Event_List *list = &selector->processes;
+	struct IO_Event_List *node = list->tail;
+	
+	while (node != list) {
+		if (node->type) {
+			struct IO_Event_Selector_KQueue_Process_Waiting *waiting = (struct IO_Event_Selector_KQueue_Process_Waiting *)node;
+			if (waiting->pid == pid) {
+				return 1;
+			}
+		}
+		
+		node = node->tail;
+	}
+	
+	return 0;
+}
+
+static
+int IO_Event_Selector_KQueue_Process_register(struct IO_Event_Selector_KQueue *selector, struct IO_Event_Selector_KQueue_Process_Waiting *waiting)
+{
+	struct kevent kev = {0};
+	kev.ident = (uintptr_t)waiting->pid;
+	kev.filter = EVFILT_PROC;
+	kev.flags = EV_ADD | EV_ONESHOT;
+	kev.fflags = NOTE_EXIT;
+	
+	int result = kevent(selector->descriptor, &kev, 1, NULL, 0, NULL);
+	if (result == -1) return -1;
+	
+	IO_Event_List_prepend(&selector->processes, &waiting->list);
+	
+	return result;
+}
+
+static
+void IO_Event_Selector_KQueue_Process_cancel(struct IO_Event_Selector_KQueue *selector, struct IO_Event_Selector_KQueue_Process_Waiting *waiting)
+{
+	IO_Event_List_pop(&waiting->list);
+	waiting->fiber = 0;
+	
+	if (selector->descriptor >= 0 && !waiting->ready && !IO_Event_Selector_KQueue_Process_waiting_p(selector, waiting->pid)) {
+		struct kevent kev = {0};
+		kev.ident = (uintptr_t)waiting->pid;
+		kev.filter = EVFILT_PROC;
+		kev.flags = EV_DELETE;
+		
+		kevent(selector->descriptor, &kev, 1, NULL, 0, NULL);
+	}
+}
+
 struct process_wait_arguments {
 	struct IO_Event_Selector_KQueue *selector;
-	struct IO_Event_Selector_KQueue_Waiting *waiting;
+	struct IO_Event_Selector_KQueue_Process_Waiting *waiting;
 	pid_t pid;
 	int flags;
 };
@@ -472,7 +547,7 @@ static
 VALUE process_wait_ensure(VALUE _arguments) {
 	struct process_wait_arguments *arguments = (struct process_wait_arguments *)_arguments;
 	
-	IO_Event_Selector_KQueue_Waiting_cancel(arguments->waiting);
+	IO_Event_Selector_KQueue_Process_cancel(arguments->selector, arguments->waiting);
 	
 	return Qnil;
 }
@@ -491,10 +566,11 @@ VALUE IO_Event_Selector_KQueue_process_wait(VALUE self, VALUE fiber, VALUE _pid,
 		return IO_Event_Selector_process_wait(pid, flags);
 	}
 	
-	struct IO_Event_Selector_KQueue_Waiting waiting = {
+	struct IO_Event_Selector_KQueue_Process_Waiting waiting = {
 		.list = {.type = &IO_Event_Selector_KQueue_process_wait_list_type},
+		.pid = pid,
+		.ready = 0,
 		.fiber = fiber,
-		.events = IO_EVENT_EXIT,
 	};
 	
 	RB_OBJ_WRITTEN(self, Qundef, fiber);
@@ -506,7 +582,7 @@ VALUE IO_Event_Selector_KQueue_process_wait(VALUE self, VALUE fiber, VALUE _pid,
 		.flags = flags,
 	};
 	
-	int result = IO_Event_Selector_KQueue_Waiting_register(selector, pid, &waiting);
+	int result = IO_Event_Selector_KQueue_Process_register(selector, &waiting);
 	if (result == -1) {
 		// OpenBSD/NetBSD return ESRCH when attempting to register an EVFILT_PROC event for a zombie process.
 		if (errno == ESRCH) {
@@ -515,7 +591,7 @@ VALUE IO_Event_Selector_KQueue_process_wait(VALUE self, VALUE fiber, VALUE _pid,
 			return IO_Event_Selector_process_status_reap(pid, flags);
 		}
 		
-		rb_sys_fail("IO_Event_Selector_KQueue_process_wait:IO_Event_Selector_KQueue_Waiting_register");
+		rb_sys_fail("IO_Event_Selector_KQueue_process_wait:IO_Event_Selector_KQueue_Process_register");
 	}
 	
 	return rb_ensure(process_wait_transfer, (VALUE)&process_wait_arguments, process_wait_ensure, (VALUE)&process_wait_arguments);
@@ -1006,20 +1082,48 @@ int IO_Event_Selector_KQueue_handle(struct IO_Event_Selector_KQueue *selector, u
 }
 
 static
+void IO_Event_Selector_KQueue_handle_process(struct IO_Event_Selector_KQueue *selector, pid_t pid, struct IO_Event_List *saved)
+{
+	struct IO_Event_List *list = &selector->processes;
+	struct IO_Event_List *node = list->tail;
+	
+	while (node != list) {
+		if (node->type) {
+			struct IO_Event_Selector_KQueue_Process_Waiting *waiting = (struct IO_Event_Selector_KQueue_Process_Waiting *)node;
+			
+			if (waiting->pid == pid) {
+				IO_Event_List_prepend(node, saved);
+				
+				waiting->ready = 1;
+				IO_Event_Selector_loop_resume(&selector->backend, waiting->fiber, 0, NULL);
+				
+				node = saved->tail;
+				IO_Event_List_pop(saved);
+				continue;
+			}
+		}
+		
+		node = node->tail;
+	}
+}
+
+static
 VALUE select_handle_events(VALUE _arguments)
 {
 	struct select_arguments *arguments = (struct select_arguments *)_arguments;
 	struct IO_Event_Selector_KQueue *selector = arguments->selector;
 	
 	for (int i = 0; i < arguments->result; i += 1) {
-		if (arguments->events[i].udata) {
+		if (arguments->events[i].filter != EVFILT_PROC && arguments->events[i].udata) {
 			struct IO_Event_Selector_KQueue_Descriptor *kqueue_descriptor = arguments->events[i].udata;
 			kqueue_descriptor->ready_events |= events_from_kevent_filter(arguments->events[i].filter);
 		}
 	}
 	
 	for (int i = 0; i < arguments->result; i += 1) {
-		if (arguments->events[i].udata) {
+		if (arguments->events[i].filter == EVFILT_PROC) {
+			IO_Event_Selector_KQueue_handle_process(selector, (pid_t)arguments->events[i].ident, &arguments->saved);
+		} else if (arguments->events[i].udata) {
 			struct IO_Event_Selector_KQueue_Descriptor *kqueue_descriptor = arguments->events[i].udata;
 			IO_Event_Selector_KQueue_handle(selector, arguments->events[i].ident, kqueue_descriptor, &arguments->saved);
 		} else {
